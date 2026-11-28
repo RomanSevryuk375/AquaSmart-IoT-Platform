@@ -13,6 +13,10 @@ void DisplayManager::begin() {
 void DisplayManager::render(const UiController& ui, const LcdViewContext& ctx) {
     LcdLines lines{};
     LcdViewFormatter::format(ui, ctx, lines);
+    renderLines(lines);
+}
+
+void DisplayManager::renderLines(const LcdLines& lines) {
     writeRowIfChanged(0, lines.line0, _lastLine0);
     writeRowIfChanged(1, lines.line1, _lastLine1);
 }

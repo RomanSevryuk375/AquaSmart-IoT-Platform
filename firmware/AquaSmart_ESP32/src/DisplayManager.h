@@ -10,6 +10,7 @@ class DisplayManager {
 public:
     void begin();
     void render(const UiController& ui, const LcdViewContext& ctx);
+    void renderLines(const LcdLines& lines);
     void showBanner(const char* line0, const char* line1);
 
 private:

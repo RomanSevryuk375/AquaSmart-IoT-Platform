@@ -43,6 +43,11 @@ bool SensorManager::begin(const DeviceConfig& deviceConfig) {
     _waterLevelStable = _waterLevelLastRaw;
     _snapshot.waterLevelSafe = _waterLevelStable;
 
+    Serial.printf("[SENS] Init: aht=%d ds18=%u soil=%d\r\n",
+                  _ahtAvailable ? 1 : 0,
+                  static_cast<unsigned>(_ds18b20.getDeviceCount()),
+                  _soilAvailable ? 1 : 0);
+
     return _waterLevelAvailable || _ahtAvailable || _dsAvailable || _soilAvailable;
 }
 
@@ -154,10 +159,16 @@ bool SensorManager::handleSensor(SensorRuntimeConfig& sensor, uint32_t nowMs, bo
             break;
     }
 
+    sensor.lastPollAtMs = nowMs;
     if (ok) {
-        sensor.lastPollAtMs = nowMs;
         sensor.hasError = false;
     } else {
+        if (!sensor.hasError) {
+            Serial.printf("[SENS] Read failed: %s (role=%d addr=%s)\r\n",
+                          sensor.name,
+                          static_cast<int>(sensor.role),
+                          sensor.connectionAddress);
+        }
         sensor.hasError = true;
     }
 
@@ -404,21 +415,26 @@ bool SensorManager::resolveDsAddress(const SensorRuntimeConfig& sensor, DeviceAd
     uint8_t parsed[8] = {};
     size_t parsedLen = 0;
     if (raw != nullptr && raw[0] != '\0' && parseDsAddressHex(raw, parsed, sizeof(parsed), parsedLen)) {
-        // Case 1: Full 8-byte ROM address (family + 6-byte serial + CRC)
+        const uint8_t deviceCount = _ds18b20.getDeviceCount();
+        DeviceAddress candidate {};
+
+        // Case 1: Exact 8-byte ROM match against a device actually present on the OneWire bus.
         if (parsedLen == 8) {
-            memcpy(address, parsed, 8);
-            return true;
+            for (uint8_t i = 0; i < deviceCount; ++i) {
+                if (_ds18b20.getAddress(candidate, i) && memcmp(candidate, parsed, 8) == 0) {
+                    memcpy(address, candidate, 8);
+                    return true;
+                }
+            }
         }
 
-        // Case 2: 7-byte w1/Wokwi format ("28-000000000001": family + 6-byte serial, no CRC)
-        if (parsedLen == 7) {
-            const uint8_t deviceCount = _ds18b20.getDeviceCount();
-            DeviceAddress candidate {};
+        // Case 2: Match 7-byte family + 6-byte serial (handles w1 "28-000000000001" AND 8-byte IDs
+        // whose trailing CRC byte is a placeholder), checking both direct and reversed serial order.
+        if (parsedLen == 7 || parsedLen == 8) {
             for (uint8_t i = 0; i < deviceCount; ++i) {
                 if (!_ds18b20.getAddress(candidate, i)) {
                     continue;
                 }
-                // Match direct order (bytes 0..6) OR reversed 6-byte serial order (Wokwi/Linux w1)
                 const bool directMatch = (memcmp(candidate, parsed, 7) == 0);
                 bool reversedSerialMatch = (candidate[0] == parsed[0]);
                 for (size_t k = 0; k < 6 && reversedSerialMatch; ++k) {
