@@ -281,6 +281,7 @@ bool ApiClient::prepareRequest(HTTPClient& http, const String& url, uint16_t tim
         http.addHeader("X-Mac-Address", _macAddress);
     }
     http.addHeader("X-Firmware-Version", FIRMWARE_VERSION);
+    http.setConnectTimeout(1500);
     http.setTimeout(timeoutMs);
     return true;
 }

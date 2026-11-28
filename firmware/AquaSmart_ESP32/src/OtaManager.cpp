@@ -24,13 +24,22 @@ void formatSha256Hex(const uint8_t digest[32], char* outHex, size_t outSize) {
 }
 }  // namespace
 
-void OtaManager::begin(ApiClient* apiClient, RelayManager* relayManager, DisplayManager* displayManager) {
+void OtaManager::begin(
+    ApiClient* apiClient,
+    OtaSafeStateCallback safeStateCallback,
+    OtaBannerCallback bannerCallback) {
     _apiClient = apiClient;
-    _relayManager = relayManager;
-    _displayManager = displayManager;
+    _safeStateCallback = safeStateCallback;
+    _bannerCallback = bannerCallback;
     _stateMachine.reset();
     _postBootConfirmed = false;
     _postBootRetryCount = 0;
+}
+
+void OtaManager::showBanner(const char* line0, const char* line1) const {
+    if (_bannerCallback != nullptr) {
+        _bannerCallback(line0, line1);
+    }
 }
 
 bool OtaManager::handlePostBootConfirmation(DeviceConfig& config, ErrorCode& errorOut) {
@@ -53,7 +62,7 @@ bool OtaManager::handlePostBootConfirmation(DeviceConfig& config, ErrorCode& err
 
     if (action.markAppValidCancelRollback) {
         const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-        Serial.printf("[OTA] esp_ota_mark_app_valid_cancel_rollback -> %d\n", static_cast<int>(err));
+        Serial.printf("[OTA] esp_ota_mark_app_valid_cancel_rollback -> %d\r\n", static_cast<int>(err));
     }
 
     if (action.errorCode != ErrorCode::NONE) {
@@ -67,9 +76,8 @@ bool OtaManager::handlePostBootConfirmation(DeviceConfig& config, ErrorCode& err
             config.controllerId,
             action.statusToReport,
             action.errorMessage);
-        // 204/2xx = ok; 404/409 = campaign already finalized/closed, clear NVS to avoid endless loop.
         statusReported = res.success || res.statusCode == 404 || res.statusCode == 409;
-        Serial.printf("[OTA] Post-boot status=%d report HTTP=%d (%s)\n",
+        Serial.printf("[OTA] Post-boot status=%d report HTTP=%d (%s)\r\n",
                       static_cast<int>(action.statusToReport),
                       res.statusCode,
                       res.message.c_str());
@@ -97,7 +105,7 @@ bool OtaManager::checkAndPerformUpdate(DeviceConfig& config, SystemState& system
     OtaCheckInfo check{};
     const ApiResult checkRes = _apiClient->checkOtaUpdate(config.controllerId, check);
     if (!checkRes.success) {
-        Serial.printf("[OTA] Check failed HTTP=%d: %s\n", checkRes.statusCode, checkRes.message.c_str());
+        Serial.printf("[OTA] Check failed HTTP=%d: %s\r\n", checkRes.statusCode, checkRes.message.c_str());
         errorOut = (checkRes.statusCode == 401 || checkRes.statusCode == 403)
             ? ErrorCode::E010_DEVICE_TOKEN_MISSING
             : ErrorCode::E012_OTA_FAILED;
@@ -108,7 +116,7 @@ bool OtaManager::checkAndPerformUpdate(DeviceConfig& config, SystemState& system
     const OtaStepAction checkAction = _stateMachine.evaluateCheckResponse(check, FIRMWARE_VERSION);
     if (checkAction.errorCode != ErrorCode::NONE) {
         errorOut = checkAction.errorCode;
-        Serial.printf("[OTA] Invalid check metadata: %s\n", checkAction.errorMessage);
+        Serial.printf("[OTA] Invalid check metadata: %s\r\n", checkAction.errorMessage);
         return false;
     }
 
@@ -126,15 +134,13 @@ bool OtaManager::checkAndPerformUpdate(DeviceConfig& config, SystemState& system
         ConfigStore::savePendingOta(config.pendingOtaCampaignId, config.pendingOtaVersion);
     }
 
-    if (checkAction.enterSafeState && _relayManager != nullptr) {
-        _relayManager->setAllSafe();
+    if (checkAction.enterSafeState && _safeStateCallback != nullptr) {
+        _safeStateCallback();
     }
 
-    if (_displayManager != nullptr) {
-        char line1[17];
-        snprintf(line1, sizeof(line1), "v%-15.15s", check.version);
-        _displayManager->showBanner("OTA Downloading", line1);
-    }
+    char line1[17];
+    snprintf(line1, sizeof(line1), "v%-15.15s", check.version);
+    showBanner("OTA Downloading", line1);
 
     _apiClient->reportOtaStatus(
         checkAction.statusCampaignId,
@@ -157,7 +163,7 @@ bool OtaManager::checkAndPerformUpdate(DeviceConfig& config, SystemState& system
             Update.abort();
         }
         errorOut = dlAction.errorCode;
-        Serial.printf("[OTA] Download/verify failed: %s (computed=%s expected=%s)\n",
+        Serial.printf("[OTA] Download/verify failed: %s (computed=%s expected=%s)\r\n",
                       dlAction.errorMessage,
                       computedSha,
                       check.fileHash);
@@ -173,17 +179,13 @@ bool OtaManager::checkAndPerformUpdate(DeviceConfig& config, SystemState& system
                 dlAction.statusToReport,
                 dlAction.errorMessage);
         }
-        if (_displayManager != nullptr) {
-            _displayManager->showBanner("OTA Failed E012", dlAction.errorMessage);
-        }
+        showBanner("OTA Failed E012", dlAction.errorMessage);
         systemState = previousState;
         return false;
     }
 
     if (dlAction.reportStatus) {
-        if (_displayManager != nullptr) {
-            _displayManager->showBanner("OTA Flashing...", check.version);
-        }
+        showBanner("OTA Flashing...", check.version);
         _apiClient->reportOtaStatus(
             dlAction.statusCampaignId,
             config.controllerId,
@@ -200,7 +202,7 @@ bool OtaManager::checkAndPerformUpdate(DeviceConfig& config, SystemState& system
     const OtaStepAction flashAction = _stateMachine.onFlashComplete(flashOk, flashErr);
     if (!flashOk || flashAction.errorCode != ErrorCode::NONE) {
         errorOut = flashAction.errorCode != ErrorCode::NONE ? flashAction.errorCode : ErrorCode::E012_OTA_FAILED;
-        Serial.printf("[OTA] Flash failed: %s\n", flashAction.errorMessage);
+        Serial.printf("[OTA] Flash failed: %s\r\n", flashAction.errorMessage);
         if (flashAction.clearPendingInNvs) {
             ConfigStore::clearPendingOta();
             config.pendingOtaCampaignId[0] = '\0';
@@ -213,15 +215,14 @@ bool OtaManager::checkAndPerformUpdate(DeviceConfig& config, SystemState& system
                 flashAction.statusToReport,
                 flashAction.errorMessage);
         }
+        showBanner("OTA Flash E012", flashAction.errorMessage);
         systemState = previousState;
         return false;
     }
 
     if (flashAction.rebootRequired) {
         Serial.println("[OTA] Flash verified and committed. Rebooting...");
-        if (_displayManager != nullptr) {
-            _displayManager->showBanner("OTA Done!", "Rebooting...");
-        }
+        showBanner("OTA Done!", "Rebooting...");
         delay(300);
         ESP.restart();
     }
@@ -317,13 +318,13 @@ bool OtaManager::streamDownloadAndWrite(
         }
 
         totalWritten += written;
-        if (contentLength > 0 && _displayManager != nullptr) {
+        if (contentLength > 0) {
             const int pct = static_cast<int>((totalWritten * 100UL) / static_cast<size_t>(contentLength));
             if (pct / 10 != lastPercent / 10) {
                 lastPercent = pct;
                 char progressLine[17];
                 snprintf(progressLine, sizeof(progressLine), "Progress: %3d%%", pct);
-                _displayManager->showBanner("OTA Downloading", progressLine);
+                showBanner("OTA Downloading", progressLine);
             }
         }
         yield();

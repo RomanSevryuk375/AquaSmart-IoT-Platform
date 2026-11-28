@@ -1,5 +1,8 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 #include <ProtocolCodecs.h>
 #include <TelemetryQueue.h>
@@ -21,11 +24,35 @@ namespace {
 constexpr uint32_t CONFIG_RETRY_INTERVAL_MS = 15000;
 constexpr uint32_t OTA_PERIODIC_CHECK_INTERVAL_MS = 1800000;  // 30 minutes
 constexpr uint32_t OTA_POSTBOOT_RETRY_INTERVAL_MS = 10000;
+constexpr uint32_t HTTP_FALLBACK_MAX_BACKOFF_MS = 30000;
+
+SemaphoreHandle_t stateMutex = nullptr;
+
+struct StateLock {
+    explicit StateLock(SemaphoreHandle_t m) : mutex(m) {
+        if (mutex != nullptr) {
+            xSemaphoreTake(mutex, portMAX_DELAY);
+        }
+    }
+    ~StateLock() {
+        if (mutex != nullptr) {
+            xSemaphoreGive(mutex);
+        }
+    }
+    SemaphoreHandle_t mutex;
+};
 
 DeviceConfig deviceConfig{};
 BackendRuntimeConfig runtimeConfig{};
+BackendRuntimeConfig stagedRuntimeConfig{};
+bool stagedRuntimeConfigReady = false;
+
+// Dedicated Core 0 network buffers (kept off FreeRTOS task stack to prevent stack overflow).
+BackendRuntimeConfig netFetchedConfig{};
+TelemetryRecord netTelemetryBatch[MAX_HTTP_BATCH_SIZE]{};
+PendingCommand netPendingCommands[8]{};
+
 SystemState systemState = SystemState::BOOT;
-ErrorCode lastError = ErrorCode::NONE;
 ErrorRegistry errorRegistry;
 
 RelayManager relayManager;
@@ -42,15 +69,34 @@ LedIndicator ledIndicator;
 UiController uiController;
 
 bool apiHealthy = false;
+bool mqttConnectedCached = false;
+uint32_t mqttReconnectCountCached = 0;
 int lastHttpStatus = 0;
 bool runtimeConfigLoaded = false;
 bool serverConfigSyncedOnce = false;
 bool bootRelaySyncPublished = false;
-bool pulseActivity = false;
+bool netPulseActivity = false;
+
+// Cross-core signals (UI Core 1 <-> Network Core 0)
+bool reqSyncConfig = false;
+bool reqFlushQueue = false;
+bool reqOtaCheck = false;
+bool reqDisconnectAndReboot = false;
+bool reqDisconnectAndReset = false;
+
+char cachedIsoUtc[25] = "1970-01-01T00:00:00Z";
+bool cachedTimeValid = false;
+int64_t pendingServerEpoch = 0;
+
+bool otaBannerActive = false;
+uint32_t otaBannerUntilMs = 0;
+char otaBannerLine0[17] = {};
+char otaBannerLine1[17] = {};
 
 uint32_t lastConfigAttemptAtMs = 0;
 uint32_t lastTelemetryAttemptAtMs = 0;
 uint32_t lastCommandPollAtMs = 0;
+uint32_t httpCommandBackoffMs = 3000;
 uint32_t lastHttpPingAtMs = 0;
 uint32_t lastOtaCheckAtMs = 0;
 uint32_t lastPostBootAttemptAtMs = 0;
@@ -61,50 +107,87 @@ char runtimeMacCanonical[18] = "00:00:00:00:00:00";
 char runtimeMacCompact[13] = "000000000000";
 }  // namespace
 
-void setError(ErrorCode errorCode, const char* message, bool critical = false) {
-    lastError = errorCode;
+void setErrorLocked(ErrorCode errorCode, const char* message, bool critical = false) {
+    bool alreadyActive = false;
+    for (size_t i = 0; i < errorRegistry.count(); ++i) {
+        const ErrorEntry* entry = errorRegistry.get(i);
+        if (entry != nullptr && entry->code == errorCode &&
+            std::strncmp(entry->detail, message != nullptr ? message : "", sizeof(entry->detail) - 1) == 0) {
+            alreadyActive = true;
+            break;
+        }
+    }
     errorRegistry.set(errorCode, message, critical);
-    Serial.printf("[ERR] %s %s\n", ErrorRegistry::codeLabel(errorCode), message);
+    if (!alreadyActive) {
+        Serial.printf("[ERR] %s %s\r\n", ErrorRegistry::codeLabel(errorCode), message);
+    }
+}
+
+void setError(ErrorCode errorCode, const char* message, bool critical = false) {
+    StateLock lock(stateMutex);
+    setErrorLocked(errorCode, message, critical);
 }
 
 void clearError(ErrorCode errorCode) {
+    StateLock lock(stateMutex);
     errorRegistry.clear(errorCode);
-    lastError = errorRegistry.latest();
 }
 
 void changeState(SystemState nextState) {
+    StateLock lock(stateMutex);
     if (systemState == nextState) {
         return;
     }
-
-    Serial.printf("[STATE] %d -> %d\n", static_cast<int>(systemState), static_cast<int>(nextState));
+    Serial.printf("[STATE] %d -> %d\r\n", static_cast<int>(systemState), static_cast<int>(nextState));
     systemState = nextState;
 }
 
-String currentTimestampUtc() {
-    if (rtcClock.isTimeValid()) {
-        return rtcClock.getIsoTimestampUtc();
-    }
-    return String("1970-01-01T00:00:00Z");
+void onOtaBanner(const char* line0, const char* line1) {
+    StateLock lock(stateMutex);
+    copyCString(otaBannerLine0, sizeof(otaBannerLine0), line0);
+    copyCString(otaBannerLine1, sizeof(otaBannerLine1), line1);
+    otaBannerActive = true;
+    otaBannerUntilMs = millis() + 4000;
+}
+
+void onOtaSafeState() {
+    StateLock lock(stateMutex);
+    relayManager.setAllSafe();
+}
+
+void getCachedTime(char* outIso, size_t outSize, bool& outValid) {
+    StateLock lock(stateMutex);
+    copyCString(outIso, outSize, cachedIsoUtc);
+    outValid = cachedTimeValid;
 }
 
 void publishPendingManualRelays() {
-    if (!mqttClient.isConnected() || !relayManager.hasAnyPendingSync()) {
+    if (!mqttClient.isConnected()) {
         return;
     }
 
     RelaySyncItem items[MAX_RELAY_COUNT];
     uint8_t channelsToClear[MAX_RELAY_COUNT];
     size_t count = 0;
+    char nowIso[25] = {};
+    bool timeValid = false;
 
-    const RelayRuntimeConfig* channels = relayManager.channels();
-    for (size_t i = 0; i < MAX_RELAY_COUNT; ++i) {
-        if (channels[i].pendingSync && channels[i].configured && channels[i].relayId[0] != '\0') {
-            copyCString(items[count].relayId, sizeof(items[count].relayId), channels[i].relayId);
-            items[count].state = channels[i].currentState;
-            items[count].isManual = channels[i].isManual;
-            channelsToClear[count] = channels[i].channel;
-            ++count;
+    {
+        StateLock lock(stateMutex);
+        if (!relayManager.hasAnyPendingSync()) {
+            return;
+        }
+        copyCString(nowIso, sizeof(nowIso), cachedIsoUtc);
+        timeValid = cachedTimeValid;
+        const RelayRuntimeConfig* channels = relayManager.channels();
+        for (size_t i = 0; i < MAX_RELAY_COUNT; ++i) {
+            if (channels[i].pendingSync && channels[i].configured && channels[i].relayId[0] != '\0') {
+                copyCString(items[count].relayId, sizeof(items[count].relayId), channels[i].relayId);
+                items[count].state = channels[i].currentState;
+                items[count].isManual = channels[i].isManual;
+                channelsToClear[count] = channels[i].channel;
+                ++count;
+            }
         }
     }
 
@@ -112,80 +195,69 @@ void publishPendingManualRelays() {
         return;
     }
 
-    const String nowIso = currentTimestampUtc();
-    if (mqttClient.publishRelaysState("manual", nowIso.c_str(), items, count)) {
+    if (mqttClient.publishRelaysState("manual", timeValid ? nowIso : "1970-01-01T00:00:00Z", items, count)) {
+        StateLock lock(stateMutex);
         for (size_t i = 0; i < count; ++i) {
             relayManager.markChannelSynced(channelsToClear[i]);
         }
-        pulseActivity = true;
-        Serial.printf("[MQTT] Published %u manual relay override(s)\n", static_cast<unsigned>(count));
+        netPulseActivity = true;
+        Serial.printf("[MQTT] Published %u manual relay override(s)\r\n", static_cast<unsigned>(count));
     }
 }
 
 void publishBootRelaysState() {
-    if (bootRelaySyncPublished || !mqttClient.isConnected() || !runtimeConfigLoaded) {
+    if (bootRelaySyncPublished || !mqttClient.isConnected()) {
         return;
     }
 
-    // Priority 1: any offline manual overrides made prior to MQTT connect win first.
+    // Priority 1: offline manual overrides win before boot sync.
     publishPendingManualRelays();
 
-    // Priority 2: report remaining configured boot physical states without forcing isManual.
     RelaySyncItem items[MAX_RELAY_COUNT];
     size_t count = 0;
-    const RelayRuntimeConfig* channels = relayManager.channels();
-    for (size_t i = 0; i < MAX_RELAY_COUNT; ++i) {
-        if (channels[i].configured &&
-            channels[i].relayId[0] != '\0' &&
-            !channels[i].pendingSync &&
-            channels[i].lastChangeSource == RelayChangeSource::BOOT) {
-            copyCString(items[count].relayId, sizeof(items[count].relayId), channels[i].relayId);
-            items[count].state = channels[i].currentState;
-            items[count].isManual = channels[i].isManual;
-            ++count;
+    char nowIso[25] = {};
+    bool timeValid = false;
+
+    {
+        StateLock lock(stateMutex);
+        if (!runtimeConfigLoaded) {
+            return;
+        }
+        copyCString(nowIso, sizeof(nowIso), cachedIsoUtc);
+        timeValid = cachedTimeValid;
+        const RelayRuntimeConfig* channels = relayManager.channels();
+        for (size_t i = 0; i < MAX_RELAY_COUNT; ++i) {
+            if (channels[i].configured &&
+                channels[i].relayId[0] != '\0' &&
+                !channels[i].pendingSync &&
+                channels[i].lastChangeSource == RelayChangeSource::BOOT) {
+                copyCString(items[count].relayId, sizeof(items[count].relayId), channels[i].relayId);
+                items[count].state = channels[i].currentState;
+                items[count].isManual = channels[i].isManual;
+                ++count;
+            }
         }
     }
 
     if (count > 0) {
-        const String nowIso = currentTimestampUtc();
-        if (mqttClient.publishRelaysState("boot", nowIso.c_str(), items, count)) {
+        if (mqttClient.publishRelaysState("boot", timeValid ? nowIso : "1970-01-01T00:00:00Z", items, count)) {
             bootRelaySyncPublished = true;
-            pulseActivity = true;
-            Serial.printf("[MQTT] Published boot state for %u relay(s)\n", static_cast<unsigned>(count));
+            StateLock lock(stateMutex);
+            netPulseActivity = true;
+            Serial.printf("[MQTT] Published boot state for %u relay(s)\r\n", static_cast<unsigned>(count));
         }
     } else {
         bootRelaySyncPublished = true;
     }
 }
 
-void publishSingleManualRelay(uint8_t channel) {
-    if (!mqttClient.isConnected()) {
-        return;
-    }
-    const RelayRuntimeConfig* ch = relayManager.getRelayByIndex(channel > 0 ? channel - 1 : MAX_RELAY_COUNT);
-    if (ch == nullptr || !ch->configured || ch->relayId[0] == '\0') {
-        return;
-    }
-
-    RelaySyncItem item{};
-    copyCString(item.relayId, sizeof(item.relayId), ch->relayId);
-    item.state = ch->currentState;
-    item.isManual = ch->isManual;
-
-    const String nowIso = currentTimestampUtc();
-    if (mqttClient.publishRelaysState("manual", nowIso.c_str(), &item, 1)) {
-        relayManager.markChannelSynced(channel);
-        pulseActivity = true;
-    }
-}
-
-TelemetryRecord buildTelemetryRecord(const SensorRuntimeConfig& sensor, const String& timestamp) {
+TelemetryRecord buildTelemetryRecord(const SensorRuntimeConfig& sensor, const char* timestamp) {
     TelemetryRecord record{};
     copyCString(record.sensorId, sizeof(record.sensorId), sensor.sensorId);
     const char* key = sensor.localKey[0] != '\0' ? sensor.localKey : "sensor";
     copyCString(record.localSensorKey, sizeof(record.localSensorKey), key);
     record.value = sensor.lastValue;
-    copyCString(record.recordedAt, sizeof(record.recordedAt), timestamp.c_str());
+    copyCString(record.recordedAt, sizeof(record.recordedAt), timestamp);
     record.critical = TelemetryQueue::isCriticalRole(sensor.role);
 
     TelemetryQueue::formatExternalMessageId(
@@ -199,31 +271,33 @@ TelemetryRecord buildTelemetryRecord(const SensorRuntimeConfig& sensor, const St
     return record;
 }
 
-void queueSensorTelemetry() {
+void queueSensorTelemetryCore1() {
     if (!rtcClock.isTimeValid()) {
         return;
     }
 
+    const String isoTs = rtcClock.getIsoTimestampUtc();
     ErrorCode queueError = ErrorCode::NONE;
+
+    StateLock lock(stateMutex);
     for (size_t index = 0; index < runtimeConfig.sensorCount; ++index) {
         auto& sensor = runtimeConfig.sensors[index];
         if (!sensor.enabled || !sensor.hasValue || sensor.hasError || sensor.sensorId[0] == '\0') {
             continue;
         }
-
         if (sensor.lastQueuedAtMs == sensor.lastPollAtMs) {
             continue;
         }
 
-        TelemetryRecord record = buildTelemetryRecord(sensor, rtcClock.getIsoTimestampUtc());
+        TelemetryRecord record = buildTelemetryRecord(sensor, isoTs.c_str());
         if (!telemetryQueue.enqueue(record, queueError)) {
             if (queueError != ErrorCode::NONE) {
-                setError(queueError, "Queue overflow");
+                setErrorLocked(queueError, "Queue overflow");
             }
             continue;
         }
         if (queueError == ErrorCode::E009_QUEUE_OVERFLOW) {
-            setError(queueError, "Queue evicted");
+            setErrorLocked(queueError, "Queue evicted");
             queueError = ErrorCode::NONE;
         }
 
@@ -231,75 +305,91 @@ void queueSensorTelemetry() {
     }
 }
 
-void sendQueuedTelemetry(bool forceFlush = false) {
-    if (!wifiManager.isConnected() || !rtcClock.isTimeValid() || telemetryQueue.count() == 0) {
+void sendQueuedTelemetryNet(bool forceFlush) {
+    if (!wifiManager.isConnected()) {
         return;
     }
 
-    const uint32_t sendInterval = runtimeConfigLoaded ? runtimeConfig.sendIntervalMs : deviceConfig.sendIntervalMs;
-    if (!forceFlush && (millis() - lastTelemetryAttemptAtMs < sendInterval)) {
+    bool timeValid = false;
+    char ignoredIso[25] = {};
+    getCachedTime(ignoredIso, sizeof(ignoredIso), timeValid);
+    if (!timeValid) {
         return;
     }
-    lastTelemetryAttemptAtMs = millis();
 
+    size_t batchSize = 0;
     const bool useMqtt = mqttClient.isConnected();
-    const size_t configuredMax = (runtimeConfigLoaded && runtimeConfig.maxBatchSize > 0)
-        ? runtimeConfig.maxBatchSize
-        : deviceConfig.maxBatchSize;
-    const size_t effectiveCap = useMqtt
-        ? (configuredMax < deviceConfig.maxMqttBatchSize ? configuredMax : deviceConfig.maxMqttBatchSize)
-        : configuredMax;
-    const size_t maxBatchSize = TelemetryQueue::computeBatchLimit(effectiveCap, useMqtt);
 
-    TelemetryRecord batch[MAX_HTTP_BATCH_SIZE];
-    const size_t batchSize = telemetryQueue.peekBatch(batch, maxBatchSize);
+    {
+        StateLock lock(stateMutex);
+        if (telemetryQueue.count() == 0) {
+            return;
+        }
+        const uint32_t sendInterval = runtimeConfigLoaded ? runtimeConfig.sendIntervalMs : deviceConfig.sendIntervalMs;
+        if (!forceFlush && (millis() - lastTelemetryAttemptAtMs < sendInterval)) {
+            return;
+        }
+        lastTelemetryAttemptAtMs = millis();
+
+        const size_t configuredMax = (runtimeConfigLoaded && runtimeConfig.maxBatchSize > 0)
+            ? runtimeConfig.maxBatchSize
+            : deviceConfig.maxBatchSize;
+        const size_t effectiveCap = useMqtt
+            ? (configuredMax < deviceConfig.maxMqttBatchSize ? configuredMax : deviceConfig.maxMqttBatchSize)
+            : configuredMax;
+        const size_t maxBatchSize = TelemetryQueue::computeBatchLimit(effectiveCap, useMqtt);
+        batchSize = telemetryQueue.peekBatch(netTelemetryBatch, maxBatchSize);
+    }
+
     if (batchSize == 0) {
         return;
     }
 
     if (useMqtt) {
-        if (mqttClient.publishTelemetry(batch, batchSize)) {
+        if (mqttClient.publishTelemetry(netTelemetryBatch, batchSize)) {
+            StateLock lock(stateMutex);
             telemetryQueue.removeProcessed(batchSize, 0);
             telemetrySentCount += static_cast<uint32_t>(batchSize);
-            pulseActivity = true;
-            clearError(ErrorCode::E005_BACKEND_UNAVAILABLE);
-            clearError(ErrorCode::E011_MQTT_DISCONNECTED);
+            netPulseActivity = true;
+            errorRegistry.clear(ErrorCode::E005_BACKEND_UNAVAILABLE);
+            errorRegistry.clear(ErrorCode::E011_MQTT_DISCONNECTED);
         } else {
             setError(ErrorCode::E011_MQTT_DISCONNECTED, "MQTT pub fail");
         }
         return;
     }
 
-    // Permanent HTTP fallback via ApiGateway (:5055) when MQTT broker is unavailable.
     ApiTelemetryResponse telemetryResponse;
-    ApiResult result = apiClient.sendTelemetry(batch, batchSize, telemetryResponse);
-    lastHttpStatus = result.statusCode;
-    if (!result.success) {
-        if (result.statusCode == 401 || result.statusCode == 403) {
-            setError(ErrorCode::E010_DEVICE_TOKEN_MISSING, "Token rejected", true);
-        } else {
-            setError(ErrorCode::E005_BACKEND_UNAVAILABLE, "Telemetry failed");
+    ApiResult result = apiClient.sendTelemetry(netTelemetryBatch, batchSize, telemetryResponse);
+    {
+        StateLock lock(stateMutex);
+        lastHttpStatus = result.statusCode;
+        if (!result.success) {
+            if (result.statusCode == 401 || result.statusCode == 403) {
+                setErrorLocked(ErrorCode::E010_DEVICE_TOKEN_MISSING, "Token rejected", true);
+            } else {
+                setErrorLocked(ErrorCode::E005_BACKEND_UNAVAILABLE, "Telemetry failed");
+            }
+            apiHealthy = false;
+            return;
         }
-        apiHealthy = false;
-        return;
-    }
 
-    telemetryQueue.removeProcessed(
-        static_cast<size_t>(telemetryResponse.acceptedCount),
-        static_cast<size_t>(telemetryResponse.skippedCount));
-    telemetrySentCount += static_cast<uint32_t>(telemetryResponse.acceptedCount);
-    apiHealthy = true;
-    pulseActivity = true;
-    clearError(ErrorCode::E005_BACKEND_UNAVAILABLE);
-
-    if (telemetryResponse.validationErrorCount > 0) {
-        setError(ErrorCode::E006_BACKEND_VALIDATION, "Validation err");
-    } else {
-        clearError(ErrorCode::E006_BACKEND_VALIDATION);
+        telemetryQueue.removeProcessed(
+            static_cast<size_t>(telemetryResponse.acceptedCount),
+            static_cast<size_t>(telemetryResponse.skippedCount));
+        telemetrySentCount += static_cast<uint32_t>(telemetryResponse.acceptedCount);
+        apiHealthy = true;
+        netPulseActivity = true;
+        errorRegistry.clear(ErrorCode::E005_BACKEND_UNAVAILABLE);
+        if (telemetryResponse.validationErrorCount > 0) {
+            setErrorLocked(ErrorCode::E006_BACKEND_VALIDATION, "Validation err");
+        } else {
+            errorRegistry.clear(ErrorCode::E006_BACKEND_VALIDATION);
+        }
     }
 }
 
-void processHttpFallbackPing() {
+void processHttpFallbackPingNet() {
     if (!wifiManager.isConnected() || mqttClient.isConnected() || deviceConfig.controllerId[0] == '\0') {
         return;
     }
@@ -313,81 +403,95 @@ void processHttpFallbackPing() {
 
     int64_t serverEpoch = 0;
     const ApiResult res = apiClient.pingController(deviceConfig.controllerId, serverEpoch);
+    StateLock lock(stateMutex);
     lastHttpStatus = res.statusCode;
     if (!res.success) {
         apiHealthy = false;
-        setError(ErrorCode::E005_BACKEND_UNAVAILABLE, "HTTP ping fail");
+        setErrorLocked(ErrorCode::E005_BACKEND_UNAVAILABLE, "HTTP ping fail");
         return;
     }
 
     apiHealthy = true;
-    pulseActivity = true;
-    clearError(ErrorCode::E005_BACKEND_UNAVAILABLE);
-
-    if (!rtcClock.isTimeValid() && serverEpoch > 0 && rtcClock.syncFromServerEpoch(serverEpoch)) {
-        clearError(ErrorCode::E003_RTC_UNAVAILABLE);
-        clearError(ErrorCode::E004_TIME_INVALID);
+    netPulseActivity = true;
+    errorRegistry.clear(ErrorCode::E005_BACKEND_UNAVAILABLE);
+    if (!cachedTimeValid && serverEpoch > 0) {
+        pendingServerEpoch = serverEpoch;
     }
 }
 
-void processHttpFallbackCommands() {
-    // HTTP command polling is disabled while MQTT session is active.
+void processHttpFallbackCommandsNet() {
     if (!wifiManager.isConnected() || mqttClient.isConnected() || deviceConfig.controllerId[0] == '\0') {
         return;
     }
 
-    if (millis() - lastCommandPollAtMs < deviceConfig.commandPollIntervalMs) {
+    // Back off HTTP polling cleanly when server is unreachable or config is not loaded yet.
+    const uint32_t intervalMs = apiHealthy ? deviceConfig.commandPollIntervalMs : httpCommandBackoffMs;
+    if (lastCommandPollAtMs != 0 && (millis() - lastCommandPollAtMs < intervalMs)) {
         return;
     }
     lastCommandPollAtMs = millis();
 
-    PendingCommand commands[8];
     size_t commandCount = 0;
-    ApiResult result = apiClient.fetchPendingCommands(commands, 8, commandCount, deviceConfig.controllerId);
-    lastHttpStatus = result.statusCode;
-    if (!result.success) {
-        setError(ErrorCode::E005_BACKEND_UNAVAILABLE, "Command poll fail");
-        apiHealthy = false;
-        return;
+    ApiResult result = apiClient.fetchPendingCommands(netPendingCommands, 8, commandCount, deviceConfig.controllerId);
+    {
+        StateLock lock(stateMutex);
+        lastHttpStatus = result.statusCode;
+        if (!result.success) {
+            setErrorLocked(ErrorCode::E005_BACKEND_UNAVAILABLE, "Command poll fail");
+            apiHealthy = false;
+            httpCommandBackoffMs = (httpCommandBackoffMs * 2 > HTTP_FALLBACK_MAX_BACKOFF_MS)
+                ? HTTP_FALLBACK_MAX_BACKOFF_MS
+                : (httpCommandBackoffMs * 2);
+            return;
+        }
+        apiHealthy = true;
+        httpCommandBackoffMs = deviceConfig.commandPollIntervalMs;
     }
 
+    char nowIso[25] = {};
+    bool timeValid = false;
+    getCachedTime(nowIso, sizeof(nowIso), timeValid);
     int64_t nowEpoch = 0;
-    if (rtcClock.isTimeValid()) {
-        ProtocolCodecs::parseIso8601UtcToEpoch(rtcClock.getIsoTimestampUtc().c_str(), nowEpoch);
+    if (timeValid) {
+        ProtocolCodecs::parseIso8601UtcToEpoch(nowIso, nowEpoch);
     }
 
     for (size_t index = 0; index < commandCount; ++index) {
         int64_t expireEpoch = 0;
-        if (commands[index].expireAt.length() > 0) {
-            ProtocolCodecs::parseIso8601UtcToEpoch(commands[index].expireAt.c_str(), expireEpoch);
+        if (netPendingCommands[index].expireAt.length() > 0) {
+            ProtocolCodecs::parseIso8601UtcToEpoch(netPendingCommands[index].expireAt.c_str(), expireEpoch);
         }
 
-        const bool desiredState = commands[index].action == 1;
+        const bool desiredState = netPendingCommands[index].action == 1;
         char errBuf[64] = {};
-        const CommandApplyStatus status = relayManager.applyServerCommand(
-            commands[index].id.c_str(),
-            commands[index].relayId.c_str(),
-            desiredState,
-            expireEpoch,
-            nowEpoch,
-            errBuf,
-            sizeof(errBuf));
+        CommandApplyStatus status;
+        {
+            StateLock lock(stateMutex);
+            status = relayManager.applyServerCommand(
+                netPendingCommands[index].id.c_str(),
+                netPendingCommands[index].relayId.c_str(),
+                desiredState,
+                expireEpoch,
+                nowEpoch,
+                errBuf,
+                sizeof(errBuf));
+        }
 
         if (status == CommandApplyStatus::APPLIED || status == CommandApplyStatus::DUPLICATE) {
-            ApiResult completeResult = apiClient.completeCommand(commands[index].id);
+            ApiResult completeResult = apiClient.completeCommand(netPendingCommands[index].id);
             if (!completeResult.success) {
                 setError(ErrorCode::E005_BACKEND_UNAVAILABLE, "Command ack fail");
                 continue;
             }
-            apiHealthy = true;
-            pulseActivity = true;
+            StateLock lock(stateMutex);
+            netPulseActivity = true;
         } else {
-            apiClient.failCommand(commands[index].id, errBuf[0] != '\0' ? String(errBuf) : String("Command failed"));
+            apiClient.failCommand(netPendingCommands[index].id, errBuf[0] != '\0' ? String(errBuf) : String("Command failed"));
         }
     }
 }
 
-bool loadRuntimeConfig(bool force = false) {
+bool loadRuntimeConfigNet(bool force) {
     if (!wifiManager.isConnected()) {
         return false;
     }
@@ -396,76 +500,83 @@ bool loadRuntimeConfig(bool force = false) {
     }
     lastConfigAttemptAtMs = millis();
 
+    netFetchedConfig = BackendRuntimeConfig{};
     String rawJson;
-    ApiResult result = apiClient.fetchRuntimeConfig(runtimeConfig, &rawJson);
-    lastHttpStatus = result.statusCode;
+    ApiResult result = apiClient.fetchRuntimeConfig(netFetchedConfig, &rawJson);
     if (!result.success) {
+        StateLock lock(stateMutex);
+        lastHttpStatus = result.statusCode;
         if (result.statusCode == 401 || result.statusCode == 403) {
-            setError(ErrorCode::E010_DEVICE_TOKEN_MISSING, "Token rejected", true);
+            setErrorLocked(ErrorCode::E010_DEVICE_TOKEN_MISSING, "Token rejected", true);
         } else {
-            setError(ErrorCode::E005_BACKEND_UNAVAILABLE, "Config fetch fail");
+            setErrorLocked(ErrorCode::E005_BACKEND_UNAVAILABLE, "Config fetch fail");
         }
         apiHealthy = false;
         return false;
     }
 
-    ConfigStore::saveRuntimeConfigCache(rawJson.c_str(), runtimeConfig.configVersion);
-    runtimeConfigLoaded = true;
-    serverConfigSyncedOnce = true;
-    sensorManager.applyRuntimeConfig(runtimeConfig, deviceConfig);
-    // Keep physical relay contacts safe/intact on config refresh; sync metadata & mode.
-    relayManager.applyRuntimeConfig(runtimeConfig, deviceConfig, false);
-    apiHealthy = true;
-    pulseActivity = true;
-    clearError(ErrorCode::E005_BACKEND_UNAVAILABLE);
-    clearError(ErrorCode::E010_DEVICE_TOKEN_MISSING);
-
-    if (mqttClient.isConnected()) {
-        if (!bootRelaySyncPublished) {
-            publishBootRelaysState();
-        } else if (relayManager.hasAnyPendingSync()) {
-            publishPendingManualRelays();
-        }
+    ConfigStore::saveRuntimeConfigCache(rawJson.c_str(), netFetchedConfig.configVersion);
+    {
+        StateLock lock(stateMutex);
+        lastHttpStatus = result.statusCode;
+        stagedRuntimeConfig = netFetchedConfig;
+        stagedRuntimeConfigReady = true;
+        serverConfigSyncedOnce = true;
+        apiHealthy = true;
+        httpCommandBackoffMs = deviceConfig.commandPollIntervalMs;
+        netPulseActivity = true;
+        errorRegistry.clear(ErrorCode::E005_BACKEND_UNAVAILABLE);
+        errorRegistry.clear(ErrorCode::E010_DEVICE_TOKEN_MISSING);
     }
 
-    Serial.printf("[CFG] Synced config v%llu (sensors=%u relays=%u)\n",
-                  static_cast<unsigned long long>(runtimeConfig.configVersion),
-                  static_cast<unsigned>(runtimeConfig.sensorCount),
-                  static_cast<unsigned>(runtimeConfig.relayCount));
+    Serial.printf("[CFG] Synced config v%llu (sensors=%u relays=%u)\r\n",
+                  static_cast<unsigned long long>(netFetchedConfig.configVersion),
+                  static_cast<unsigned>(netFetchedConfig.sensorCount),
+                  static_cast<unsigned>(netFetchedConfig.relayCount));
     return true;
 }
 
-void processMqttIncoming() {
+void processMqttIncomingNet() {
     if (!mqttClient.isConnected()) {
         return;
     }
 
+    char nowIso[25] = {};
+    bool timeValid = false;
+    getCachedTime(nowIso, sizeof(nowIso), timeValid);
     int64_t nowEpoch = 0;
-    const String nowIso = currentTimestampUtc();
-    if (rtcClock.isTimeValid()) {
-        ProtocolCodecs::parseIso8601UtcToEpoch(nowIso.c_str(), nowEpoch);
+    if (timeValid) {
+        ProtocolCodecs::parseIso8601UtcToEpoch(nowIso, nowEpoch);
     }
 
     MqttRelayCommand cmd{};
     while (mqttClient.popIncomingCommand(cmd)) {
         char errBuf[64] = {};
-        const CommandApplyStatus status = relayManager.applyServerCommand(
-            cmd.commandId,
-            cmd.relayId,
-            cmd.targetState,
-            cmd.expireAtEpochSec,
-            nowEpoch,
-            errBuf,
-            sizeof(errBuf));
+        CommandApplyStatus status;
+        {
+            StateLock lock(stateMutex);
+            status = relayManager.applyServerCommand(
+                cmd.commandId,
+                cmd.relayId,
+                cmd.targetState,
+                cmd.expireAtEpochSec,
+                nowEpoch,
+                errBuf,
+                sizeof(errBuf));
+        }
 
         const bool completed = (status == CommandApplyStatus::APPLIED || status == CommandApplyStatus::DUPLICATE);
         mqttClient.publishCommandAck(
             cmd.commandId,
             completed,
             completed ? nullptr : (errBuf[0] != '\0' ? errBuf : "Command failed"),
-            nowIso.c_str());
-        pulseActivity = true;
-        Serial.printf("[MQTT] Command %s relay=%s target=%d -> %s\n",
+            timeValid ? nowIso : "1970-01-01T00:00:00Z");
+
+        {
+            StateLock lock(stateMutex);
+            netPulseActivity = true;
+        }
+        Serial.printf("[MQTT] Command %s relay=%s target=%d -> %s\r\n",
                       cmd.commandId,
                       cmd.relayId,
                       cmd.targetState ? 1 : 0,
@@ -474,27 +585,188 @@ void processMqttIncoming() {
 
     ConfigNotifyMessage notify{};
     if (mqttClient.popConfigNotify(notify)) {
-        Serial.printf("[MQTT] config/notify version=%llu (local=%llu, reason=%s)\n",
+        uint64_t localVersion = 0;
+        {
+            StateLock lock(stateMutex);
+            localVersion = runtimeConfig.configVersion;
+        }
+        Serial.printf("[MQTT] config/notify version=%llu (local=%llu, reason=%s)\r\n",
                       static_cast<unsigned long long>(notify.version),
-                      static_cast<unsigned long long>(runtimeConfig.configVersion),
+                      static_cast<unsigned long long>(localVersion),
                       notify.reason);
-        if (ProtocolCodecs::shouldTriggerConfigSync(notify.version, runtimeConfig.configVersion)) {
-            loadRuntimeConfig(true);
+        if (ProtocolCodecs::shouldTriggerConfigSync(notify.version, localVersion)) {
+            loadRuntimeConfigNet(true);
         }
     }
 }
 
-void runOtaCheck() {
+void runOtaCheckNet() {
     if (!wifiManager.isConnected()) {
         return;
     }
 
     lastOtaCheckAtMs = millis();
+    SystemState localState;
+    {
+        StateLock lock(stateMutex);
+        localState = systemState;
+    }
+
     ErrorCode otaErr = ErrorCode::NONE;
-    if (otaManager.checkAndPerformUpdate(deviceConfig, systemState, otaErr)) {
-        clearError(ErrorCode::E012_OTA_FAILED);
-    } else if (otaErr != ErrorCode::NONE) {
-        setError(otaErr, otaErr == ErrorCode::E010_DEVICE_TOKEN_MISSING ? "OTA token err" : "OTA check fail");
+    const bool ok = otaManager.checkAndPerformUpdate(deviceConfig, localState, otaErr);
+    {
+        StateLock lock(stateMutex);
+        systemState = localState;
+        if (ok) {
+            errorRegistry.clear(ErrorCode::E012_OTA_FAILED);
+        } else if (otaErr != ErrorCode::NONE) {
+            setErrorLocked(otaErr, otaErr == ErrorCode::E010_DEVICE_TOKEN_MISSING ? "OTA token err" : "OTA check fail");
+        }
+    }
+}
+
+void networkTask(void*) {
+    for (;;) {
+        bool doSyncConfig = false;
+        bool doFlushQueue = false;
+        bool doOtaCheck = false;
+        bool doReboot = false;
+        bool doReset = false;
+        SystemState currentState;
+
+        {
+            StateLock lock(stateMutex);
+            currentState = systemState;
+            doSyncConfig = reqSyncConfig;
+            doFlushQueue = reqFlushQueue;
+            doOtaCheck = reqOtaCheck;
+            doReboot = reqDisconnectAndReboot;
+            doReset = reqDisconnectAndReset;
+            reqSyncConfig = false;
+            reqFlushQueue = false;
+            reqOtaCheck = false;
+        }
+
+        if (doReboot) {
+            mqttClient.disconnect();
+            delay(150);
+            ESP.restart();
+        }
+        if (doReset) {
+            mqttClient.disconnect();
+            ConfigStore::reset();
+            delay(300);
+            ESP.restart();
+        }
+
+        if (currentState == SystemState::CONNECT_WIFI || !wifiManager.isConnected()) {
+            ErrorCode wifiErr = ErrorCode::NONE;
+            SystemState nextState = currentState;
+            wifiManager.update(nextState, wifiErr);
+            if (nextState != currentState) {
+                changeState(nextState);
+                currentState = nextState;
+            }
+            if (wifiErr != ErrorCode::NONE) {
+                setError(wifiErr, "WiFi timeout");
+            }
+        }
+
+        if (currentState == SystemState::CONNECT_WIFI && wifiManager.isConnected()) {
+            clearError(ErrorCode::E002_WIFI_FAILED);
+            changeState(SystemState::SYNC_TIME);
+            currentState = SystemState::SYNC_TIME;
+        }
+
+        if (wifiManager.isConnected() && currentState == SystemState::SYNC_TIME) {
+            changeState(SystemState::CONNECT_MQTT);
+            currentState = SystemState::CONNECT_MQTT;
+        }
+
+        if (doSyncConfig || (wifiManager.isConnected() && !serverConfigSyncedOnce)) {
+            loadRuntimeConfigNet(doSyncConfig);
+        }
+
+        if (wifiManager.isConnected() && !otaManager.isPostBootConfirmed() &&
+            (lastPostBootAttemptAtMs == 0 || millis() - lastPostBootAttemptAtMs >= OTA_POSTBOOT_RETRY_INTERVAL_MS)) {
+            lastPostBootAttemptAtMs = millis();
+            ErrorCode otaErr = ErrorCode::NONE;
+            otaManager.handlePostBootConfirmation(deviceConfig, otaErr);
+            if (otaErr != ErrorCode::NONE) {
+                setError(otaErr, "OTA rollback");
+            }
+        }
+
+        const String ipStr = wifiManager.isConnected() ? wifiManager.localIp().toString() : String("0.0.0.0");
+        const int rssi = wifiManager.isConnected() ? WiFi.RSSI() : 0;
+        char nowIso[25] = {};
+        bool timeValid = false;
+        getCachedTime(nowIso, sizeof(nowIso), timeValid);
+
+        if (currentState != SystemState::SAFE_MODE && currentState != SystemState::OTA_UPDATING) {
+            ErrorCode mqttErr = ErrorCode::NONE;
+            mqttClient.update(
+                wifiManager.isConnected(),
+                ipStr.c_str(),
+                rssi,
+                timeValid ? nowIso : "1970-01-01T00:00:00Z",
+                mqttErr);
+            if (mqttErr != ErrorCode::NONE) {
+                setError(mqttErr, "MQTT disconn");
+            }
+        }
+
+        if (mqttClient.consumeJustConnected()) {
+            clearError(ErrorCode::E011_MQTT_DISCONNECTED);
+            publishPendingManualRelays();
+            publishBootRelaysState();
+            mqttClient.completeSessionStartup(
+                ipStr.c_str(),
+                rssi,
+                millis() / 1000UL,
+                timeValid ? nowIso : "1970-01-01T00:00:00Z");
+            if (!otaManager.isPostBootConfirmed()) {
+                ErrorCode otaErr = ErrorCode::NONE;
+                otaManager.handlePostBootConfirmation(deviceConfig, otaErr);
+                if (otaErr != ErrorCode::NONE) {
+                    setError(otaErr, "OTA rollback");
+                }
+            }
+        }
+
+        processMqttIncomingNet();
+
+        const bool mqttNow = mqttClient.isConnected();
+        {
+            StateLock lock(stateMutex);
+            mqttConnectedCached = mqttNow;
+            mqttReconnectCountCached = mqttClient.reconnectCount();
+        }
+
+        if (wifiManager.isConnected() && mqttNow) {
+            changeState(SystemState::ONLINE);
+            publishPendingManualRelays();
+            if (!bootRelaySyncPublished) {
+                publishBootRelaysState();
+            }
+            sendQueuedTelemetryNet(doFlushQueue);
+            if (doOtaCheck || (otaManager.isPostBootConfirmed() &&
+                (millis() - lastOtaCheckAtMs >= OTA_PERIODIC_CHECK_INTERVAL_MS))) {
+                runOtaCheckNet();
+            }
+        } else if (wifiManager.isConnected() && currentState != SystemState::SAFE_MODE) {
+            changeState(SystemState::DEGRADED_OFFLINE);
+            processHttpFallbackPingNet();
+            sendQueuedTelemetryNet(doFlushQueue);
+            processHttpFallbackCommandsNet();
+            if (doOtaCheck) {
+                runOtaCheckNet();
+            }
+        } else if (currentState != SystemState::SAFE_MODE && currentState != SystemState::CONNECT_WIFI) {
+            changeState(SystemState::DEGRADED_OFFLINE);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
@@ -509,56 +781,49 @@ void initializeRuntimeIdentity() {
     apiClient.setMacAddress(String(runtimeMacCanonical));
 }
 
-void executeUiAction(const UiAction& action) {
+void executeUiActionCore1(const UiAction& action, bool& pulseActivity) {
+    StateLock lock(stateMutex);
     switch (action.type) {
         case UiActionType::NONE:
             break;
         case UiActionType::TOGGLE_RELAY_STATE:
-            // Mark pendingSync first; cleared immediately upon confirmed MQTT publish.
+            // pendingSync stays true until Core 0 confirms MQTT relays/state publish.
             if (relayManager.manualToggle(action.relayChannel, false)) {
                 pulseActivity = true;
-                publishSingleManualRelay(action.relayChannel);
             }
             break;
         case UiActionType::TOGGLE_RELAY_MODE:
             if (relayManager.manualToggleMode(action.relayChannel, false)) {
                 pulseActivity = true;
-                publishSingleManualRelay(action.relayChannel);
             }
             break;
         case UiActionType::SYNC_CONFIG:
-            if (wifiManager.isConnected()) {
-                loadRuntimeConfig(true);
-            }
+            reqSyncConfig = true;
+            pulseActivity = true;
             break;
         case UiActionType::FLUSH_QUEUE:
-            sendQueuedTelemetry(true);
+            reqFlushQueue = true;
+            pulseActivity = true;
             break;
         case UiActionType::CLEAR_NON_CRITICAL_ERRORS:
             errorRegistry.clearNonCritical();
-            lastError = errorRegistry.latest();
             break;
         case UiActionType::OTA_CHECK:
-            runOtaCheck();
+            reqOtaCheck = true;
+            pulseActivity = true;
             break;
         case UiActionType::SAFE_STATE_ALL:
             relayManager.setAllSafe();
             pulseActivity = true;
-            publishPendingManualRelays();
             break;
         case UiActionType::REBOOT:
             Serial.println("[SYS] Manual reboot requested.");
-            mqttClient.disconnect();
-            delay(200);
-            ESP.restart();
+            reqDisconnectAndReboot = true;
             break;
         case UiActionType::FACTORY_RESET:
             Serial.println("[RESET] Factory reset triggered via System -> Factory Reset!");
-            changeState(SystemState::FACTORY_RESET);
-            mqttClient.disconnect();
-            ConfigStore::reset();
-            delay(500);
-            ESP.restart();
+            systemState = SystemState::FACTORY_RESET;
+            reqDisconnectAndReset = true;
             break;
     }
 }
@@ -566,8 +831,9 @@ void executeUiAction(const UiAction& action) {
 void setup() {
     Serial.begin(115200);
     delay(200);
-    Serial.printf("[BOOT] AquaSmart firmware v%s\n", FIRMWARE_VERSION);
+    Serial.printf("[BOOT] AquaSmart firmware v%s\r\n", FIRMWARE_VERSION);
 
+    stateMutex = xSemaphoreCreateMutex();
     changeState(SystemState::LOAD_CONFIG);
 
     WiFi.mode(WIFI_STA);
@@ -591,7 +857,7 @@ void setup() {
     initializeRuntimeIdentity();
     apiClient.begin(deviceConfig);
     mqttClient.begin(deviceConfig, runtimeMacCanonical);
-    otaManager.begin(&apiClient, &relayManager, &displayManager);
+    otaManager.begin(&apiClient, &onOtaSafeState, &onOtaBanner);
 
     if (!sensorManager.begin(deviceConfig)) {
         setError(ErrorCode::E007_SENSOR_READ_FAILED, "No sensors init");
@@ -600,7 +866,7 @@ void setup() {
     if (runtimeConfigLoaded) {
         sensorManager.applyRuntimeConfig(runtimeConfig, deviceConfig);
         relayManager.applyRuntimeConfig(runtimeConfig, deviceConfig, false);
-        Serial.printf("[CFG] Loaded NVS cache v%llu (sensors=%u relays=%u)\n",
+        Serial.printf("[CFG] Loaded NVS cache v%llu (sensors=%u relays=%u)\r\n",
                       static_cast<unsigned long long>(runtimeConfig.configVersion),
                       static_cast<unsigned>(runtimeConfig.sensorCount),
                       static_cast<unsigned>(runtimeConfig.relayCount));
@@ -619,37 +885,65 @@ void setup() {
     } else {
         changeState(SystemState::CONNECT_WIFI);
     }
+
+    // Isolate all blocking TCP/HTTP/MQTT/OTA work on Core 0 so Core 1 UI/Relays stay < 10ms responsive.
+    xTaskCreatePinnedToCore(&networkTask, "aqua-net", 12288, nullptr, 1, nullptr, 0);
 }
 
 void loop() {
-    pulseActivity = false;
+    bool pulseActivity = false;
 
-    const InputEvent inputEvent = inputManager.update();
-    const UiAction action = uiController.handleInput(
-        inputEvent,
-        runtimeConfig.isLoaded ? runtimeConfig.sensorCount : 0,
-        errorRegistry.count());
-    executeUiAction(action);
-
-    if (systemState == SystemState::CONNECT_WIFI || !wifiManager.isConnected()) {
-        ErrorCode wifiErr = ErrorCode::NONE;
-        wifiManager.update(systemState, wifiErr);
-        if (wifiErr != ErrorCode::NONE) {
-            setError(wifiErr, "WiFi timeout");
+    // 1. Apply any newly fetched BackendRuntimeConfig from Core 0 on Core 1 (I2C/Sensor owner).
+    {
+        StateLock lock(stateMutex);
+        if (stagedRuntimeConfigReady) {
+            runtimeConfig = stagedRuntimeConfig;
+            stagedRuntimeConfigReady = false;
+            runtimeConfigLoaded = true;
+            sensorManager.applyRuntimeConfig(runtimeConfig, deviceConfig);
+            relayManager.applyRuntimeConfig(runtimeConfig, deviceConfig, false);
+        }
+        if (pendingServerEpoch > 0) {
+            const int64_t ep = pendingServerEpoch;
+            pendingServerEpoch = 0;
+            if (rtcClock.syncFromServerEpoch(ep)) {
+                errorRegistry.clear(ErrorCode::E003_RTC_UNAVAILABLE);
+                errorRegistry.clear(ErrorCode::E004_TIME_INVALID);
+            }
+        }
+        if (netPulseActivity) {
+            pulseActivity = true;
+            netPulseActivity = false;
         }
     }
 
-    if (systemState == SystemState::CONNECT_WIFI && wifiManager.isConnected()) {
-        clearError(ErrorCode::E002_WIFI_FAILED);
-        changeState(SystemState::SYNC_TIME);
+    // 2. Non-blocking local input + 2-level LCD menu + immediate manual relay switching.
+    size_t sensorCount = 0;
+    size_t errCount = 0;
+    {
+        StateLock lock(stateMutex);
+        sensorCount = runtimeConfig.isLoaded ? runtimeConfig.sensorCount : 0;
+        errCount = errorRegistry.count();
     }
 
-    if (systemState == SystemState::SYNC_TIME ||
-        systemState == SystemState::CONNECT_MQTT ||
-        systemState == SystemState::ONLINE ||
-        systemState == SystemState::DEGRADED_OFFLINE) {
+    const InputEvent inputEvent = inputManager.update();
+    const UiAction action = uiController.handleInput(inputEvent, sensorCount, errCount);
+    if (inputEvent.type != InputEventType::NONE) {
+        Serial.printf("[UI] ev=%d long=%d -> lvl=%d root=%u relay=%u act=%d\r\n",
+                      static_cast<int>(inputEvent.type),
+                      inputEvent.longPress ? 1 : 0,
+                      static_cast<int>(uiController.level()),
+                      static_cast<unsigned>(uiController.rootIndex()),
+                      static_cast<unsigned>(uiController.selectedRelayIndex()),
+                      static_cast<int>(action.type));
+    }
+    executeUiActionCore1(action, pulseActivity);
+
+    // 3. RTC (NTP + DS1307 I2C) & Sensors (I2C/OneWire/GPIO) strictly on Core 1.
+    const bool wifiUp = wifiManager.isConnected();
+    {
         ErrorCode rtcErr = ErrorCode::NONE;
-        if (rtcClock.update(rtcErr, wifiManager.isConnected())) {
+        if (rtcClock.update(rtcErr, wifiUp)) {
             clearError(ErrorCode::E003_RTC_UNAVAILABLE);
             clearError(ErrorCode::E004_TIME_INVALID);
         } else if (rtcErr != ErrorCode::NONE) {
@@ -657,54 +951,13 @@ void loop() {
         }
     }
 
-    if (wifiManager.isConnected() && systemState == SystemState::SYNC_TIME) {
-        changeState(SystemState::CONNECT_MQTT);
-    }
-
-    if (wifiManager.isConnected() && !serverConfigSyncedOnce) {
-        loadRuntimeConfig(false);
-    }
-
-    if (wifiManager.isConnected() && !otaManager.isPostBootConfirmed() &&
-        (lastPostBootAttemptAtMs == 0 || millis() - lastPostBootAttemptAtMs >= OTA_POSTBOOT_RETRY_INTERVAL_MS)) {
-        lastPostBootAttemptAtMs = millis();
-        ErrorCode otaErr = ErrorCode::NONE;
-        otaManager.handlePostBootConfirmation(deviceConfig, otaErr);
-        if (otaErr != ErrorCode::NONE) {
-            setError(otaErr, "OTA rollback");
+    {
+        StateLock lock(stateMutex);
+        cachedTimeValid = rtcClock.isTimeValid();
+        if (cachedTimeValid) {
+            copyCString(cachedIsoUtc, sizeof(cachedIsoUtc), rtcClock.getIsoTimestampUtc().c_str());
         }
     }
-
-    const String ipStr = wifiManager.isConnected() ? wifiManager.localIp().toString() : String("0.0.0.0");
-    const int rssi = wifiManager.isConnected() ? WiFi.RSSI() : 0;
-    const String nowIso = currentTimestampUtc();
-
-    if (systemState != SystemState::SAFE_MODE && systemState != SystemState::OTA_UPDATING) {
-        ErrorCode mqttErr = ErrorCode::NONE;
-        mqttClient.update(wifiManager.isConnected(), ipStr.c_str(), rssi, nowIso.c_str(), mqttErr);
-        if (mqttErr != ErrorCode::NONE) {
-            setError(mqttErr, "MQTT disconn");
-        }
-    }
-
-    if (mqttClient.consumeJustConnected()) {
-        clearError(ErrorCode::E011_MQTT_DISCONNECTED);
-        // Priority 1: sync offline manual overrides BEFORE status=online triggers server redelivery.
-        publishPendingManualRelays();
-        publishBootRelaysState();
-        // Priority 2: subscribe to commands/config and publish retained status=online.
-        mqttClient.completeSessionStartup(ipStr.c_str(), rssi, millis() / 1000UL, nowIso.c_str());
-        // Priority 3: confirm pending OTA rollback state if applicable.
-        if (!otaManager.isPostBootConfirmed()) {
-            ErrorCode otaErr = ErrorCode::NONE;
-            otaManager.handlePostBootConfirmation(deviceConfig, otaErr);
-            if (otaErr != ErrorCode::NONE) {
-                setError(otaErr, "OTA rollback");
-            }
-        }
-    }
-
-    processMqttIncoming();
 
     if (runtimeConfigLoaded) {
         ErrorCode sensorErr = ErrorCode::NONE;
@@ -713,62 +966,68 @@ void loop() {
         } else {
             clearError(ErrorCode::E007_SENSOR_READ_FAILED);
         }
-        queueSensorTelemetry();
+        queueSensorTelemetryCore1();
     }
 
-    if (wifiManager.isConnected() && mqttClient.isConnected()) {
-        changeState(SystemState::ONLINE);
-        if (relayManager.hasAnyPendingSync()) {
-            publishPendingManualRelays();
-        }
-        if (runtimeConfigLoaded && !bootRelaySyncPublished) {
-            publishBootRelaysState();
-        }
-        sendQueuedTelemetry(false);
-        if (otaManager.isPostBootConfirmed() &&
-            (millis() - lastOtaCheckAtMs >= OTA_PERIODIC_CHECK_INTERVAL_MS)) {
-            runOtaCheck();
-        }
-    } else if (wifiManager.isConnected() && systemState != SystemState::SAFE_MODE) {
-        // MQTT broker offline -> remain in DEGRADED_OFFLINE while HTTP fallback keeps data flowing.
-        changeState(SystemState::DEGRADED_OFFLINE);
-        processHttpFallbackPing();
-        sendQueuedTelemetry(false);
-        processHttpFallbackCommands();
-    } else if (systemState != SystemState::SAFE_MODE && systemState != SystemState::CONNECT_WIFI) {
-        changeState(SystemState::DEGRADED_OFFLINE);
-    }
-
+    // 4. Format LCD1602 lines under mutex, then write over I2C outside mutex.
+    bool showOtaBanner = false;
+    char banner0[17] = {};
+    char banner1[17] = {};
+    LcdLines formattedLines{};
     LcdViewContext viewCtx{};
-    viewCtx.systemState = systemState;
-    viewCtx.wifiConnected = wifiManager.isConnected();
-    viewCtx.mqttConnected = mqttClient.isConnected();
-    viewCtx.httpHealthy = apiHealthy;
-    viewCtx.lastHttpStatus = lastHttpStatus;
-    viewCtx.wifiRssi = rssi;
-    viewCtx.mqttReconnectCount = mqttClient.reconnectCount();
-    copyCString(viewCtx.wifiSsid, sizeof(viewCtx.wifiSsid), deviceConfig.wifiSsid);
-    copyCString(viewCtx.ipAddress, sizeof(viewCtx.ipAddress), ipStr.c_str());
-    copyCString(viewCtx.mqttHost, sizeof(viewCtx.mqttHost), deviceConfig.mqttHost);
-    rtcClock.getShortTime(viewCtx.shortTime, sizeof(viewCtx.shortTime));
-    rtcClock.getFullDateTime(viewCtx.fullDateTime, sizeof(viewCtx.fullDateTime));
-    viewCtx.timeFromNtp = rtcClock.isSyncedFromNtp();
-    viewCtx.timeValid = rtcClock.isTimeValid();
-    viewCtx.queueCount = telemetryQueue.count();
-    viewCtx.queueCapacity = telemetryQueue.capacity();
-    viewCtx.telemetrySentCount = telemetrySentCount;
-    viewCtx.snapshot = sensorManager.getSnapshot();
-    viewCtx.snapshot.rtcAvailable = rtcClock.isRtcAvailable();
-    viewCtx.runtimeConfig = &runtimeConfig;
-    viewCtx.relays = relayManager.channels();
-    viewCtx.errors = &errorRegistry;
+    SystemState snapState = SystemState::BOOT;
+    bool snapMqtt = false;
+    bool hasErrors = false;
 
-    displayManager.render(uiController, viewCtx);
-    ledIndicator.update(
-        systemState,
-        wifiManager.isConnected(),
-        mqttClient.isConnected(),
-        pulseActivity,
-        errorRegistry.count() > 0);
-    delay(20);
+    {
+        StateLock lock(stateMutex);
+        if (otaBannerActive && (systemState == SystemState::OTA_UPDATING || millis() < otaBannerUntilMs)) {
+            showOtaBanner = true;
+            copyCString(banner0, sizeof(banner0), otaBannerLine0);
+            copyCString(banner1, sizeof(banner1), otaBannerLine1);
+        } else {
+            otaBannerActive = false;
+        }
+
+        snapState = systemState;
+        snapMqtt = mqttConnectedCached;
+        hasErrors = errorRegistry.count() > 0;
+
+        if (!showOtaBanner) {
+            viewCtx.systemState = systemState;
+            viewCtx.wifiConnected = wifiUp;
+            viewCtx.mqttConnected = mqttConnectedCached;
+            viewCtx.httpHealthy = apiHealthy;
+            viewCtx.lastHttpStatus = lastHttpStatus;
+            viewCtx.wifiRssi = wifiUp ? WiFi.RSSI() : 0;
+            viewCtx.mqttReconnectCount = mqttReconnectCountCached;
+            copyCString(viewCtx.wifiSsid, sizeof(viewCtx.wifiSsid), deviceConfig.wifiSsid);
+            copyCString(viewCtx.ipAddress, sizeof(viewCtx.ipAddress),
+                        wifiUp ? wifiManager.localIp().toString().c_str() : "0.0.0.0");
+            copyCString(viewCtx.mqttHost, sizeof(viewCtx.mqttHost), deviceConfig.mqttHost);
+            rtcClock.getShortTime(viewCtx.shortTime, sizeof(viewCtx.shortTime));
+            rtcClock.getFullDateTime(viewCtx.fullDateTime, sizeof(viewCtx.fullDateTime));
+            viewCtx.timeFromNtp = rtcClock.isSyncedFromNtp();
+            viewCtx.timeValid = rtcClock.isTimeValid();
+            viewCtx.queueCount = telemetryQueue.count();
+            viewCtx.queueCapacity = telemetryQueue.capacity();
+            viewCtx.telemetrySentCount = telemetrySentCount;
+            viewCtx.snapshot = sensorManager.getSnapshot();
+            viewCtx.snapshot.rtcAvailable = rtcClock.isRtcAvailable();
+            viewCtx.runtimeConfig = &runtimeConfig;
+            viewCtx.relays = relayManager.channels();
+            viewCtx.errors = &errorRegistry;
+
+            LcdViewFormatter::format(uiController, viewCtx, formattedLines);
+        }
+    }
+
+    if (showOtaBanner) {
+        displayManager.showBanner(banner0, banner1);
+    } else {
+        displayManager.renderLines(formattedLines);
+    }
+
+    ledIndicator.update(snapState, wifiUp, snapMqtt, pulseActivity, hasErrors);
+    delay(2);
 }
