@@ -64,3 +64,9 @@ docker-compose.override.yml
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# CAD Python environment & generated outputs
+cad/.venv/
+cad/out/
+cad/**/__pycache__/
+*.pyc

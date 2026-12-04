@@ -1,0 +1,8 @@
+build123d
+trimesh
+networkx
+pyvista
+pillow
+numpy
+scipy
+lxml
