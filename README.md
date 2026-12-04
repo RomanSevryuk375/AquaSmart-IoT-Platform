@@ -1,131 +1,197 @@
-[English](README.md) | [Русский](README.ru.md)
+**Русский** | [English](README.en.md)
 
-# AquaSmart IoT Platform
+# AquaSmart (AquaAPI)
 
-![.NET 8](https://img.shields.io/badge/.NET_8.0-512BD4?style=for-the-badge&logo=dotnet&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL_16-316192?style=for-the-badge&logo=postgresql&logoColor=white)
-![RabbitMQ](https://img.shields.io/badge/RabbitMQ-FF6600?style=for-the-badge&logo=rabbitmq&logoColor=white)
-![gRPC](https://img.shields.io/badge/gRPC-244C5A?style=for-the-badge&logo=grpc&logoColor=white)
-![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white)
-![C++](https://img.shields.io/badge/C++_ESP32-00599C?style=for-the-badge&logo=c%2B%2B&logoColor=white)
+Распределённая IoT-платформа для мониторинга и автоматизации аквариумов, террариумов и гроубоксов на базе микросервисной архитектуры (`.NET 8`, `Go`, `EMQX`, `RabbitMQ`, `PostgreSQL`, `Redis`, `MinIO`) и прошивки для `ESP32` (`C++` / `FreeRTOS` / `PlatformIO`).
 
-> **A distributed IoT ecosystem for real-time monitoring and automation of aquariums, terrariums, and growboxes.**  
-> This project is designed as an engineering portfolio piece to demonstrate advanced software architecture, distributed systems communication, comprehensive automated testing, and hardware-software integration.
+## Навигация по документации
 
----
-
-## Architectural Overview
-
-The backend is built as a distributed system using a **Microservices Architecture**. It is designed for high availability, fault tolerance, and strict separation of concerns.
-
-### Microservices Breakdown
-*   **API Gateway (YARP)**: Acts as the single entry point. Handles request routing, SSL termination, and centralized JWT validation.
-*   **Identity Service**: Manages users, JWT authentication, refresh token rotation, and Role/Subscription-based access control (RBAC).
-*   **Device Service**: Handles hardware node provisioning, configuration syncing, and relay command queuing. Acts as a gRPC server for hardware validation.
-*   **Control Service**: Evaluates automation rules, schedules (Cron-based via Quartz), and manages vacation modes.
-*   **Telemetry Service**: Ingests high-frequency sensor data, aggregates it to optimize database storage, and broadcasts real-time updates via SignalR.
-*   **Notification Service**: Processes alerts and handles asynchronous message delivery via Telegram API and SMTP.
-
----
-
-## Inter-Service Communication
-
-To ensure decoupling and performance, the system employs a hybrid communication strategy:
-
-1.  **Asynchronous Messaging (RabbitMQ & MassTransit)**
-    Used for eventual consistency and event-driven reactions (e.g., `SensorNoDataEvent`, `TelemetryReceivedEvent`). To solve the dual-write problem, the **Transactional Outbox Pattern** is implemented. Domain events are serialized into an `outbox_messages` table within the same EF Core transaction and subsequently dispatched by a background Quartz worker.
-2.  **Synchronous RPC (gRPC)**
-    Used exclusively for strict, high-performance internal validations that cannot rely on eventual consistency. Defined via strict `.proto` contracts (e.g., `DeviceIntegrationGrpc`). For instance, the Control and Notification services query the Device service via gRPC to validate hardware token assignments and fetch metadata before processing rules.
-3.  **Real-Time Streaming (SignalR)**
-    Used in the Telemetry Service to stream raw and aggregated sensor data directly to connected web or mobile clients.
-
----
-
-## Testing Strategy
-
-The platform features a rigorous, multi-layered automated testing pipeline, orchestrated via **GitHub Actions** (`microservices-ci.yml`).
-
-<details>
-<summary><b>View Testing Layers Details</b></summary>
-
-*   **Architecture Tests (`NetArchTest.Rules`)**
-    Ensures strict adherence to Clean Architecture. Tests verify that Domain layers have no external dependencies, application layers only depend on Domain, and that all Handlers/Validators follow project naming conventions.
-*   **Unit Tests (`xUnit`, `NSubstitute`, `FluentAssertions`)**
-    Isolates and tests domain entities, value objects, MediatR pipeline behaviors (e.g., `TransactionBehavior`), and business logic without invoking the database.
-*   **Integration Tests (`Testcontainers`, `Respawn`)**
-    Spins up ephemeral PostgreSQL containers for each test run. Validates EF Core mappings, Dapper queries, and MediatR handlers interacting with the actual database. `Respawn` is used to cleanly reset database states between test executions.
-*   **End-to-End (E2E) Tests (`WebApplicationFactory`)**
-    Validates complete HTTP request lifecycles, including API Gateway routing, JWT authorization handlers, and HTTP response serialization. Mocked authentication handlers bypass actual token generation to focus on endpoint behavior.
-</details>
-
----
-
-## Applied Patterns and Principles
-
-The codebase strictly adheres to **SOLID** principles and heavily utilizes modern enterprise design patterns.
-
-### 1. Domain-Driven Design (DDD)
-*   **Rich Domain Models**: Entities (e.g., `Sensor`, `Relay`) encapsulate their own state. State mutation is only possible through explicit domain methods, protecting invariants.
-*   **Value Objects**: Concepts like `MacAddress`, `ConnectionAddress`, and `ConditionThreshold` are modeled as immutable records with built-in validation.
-
-### 2. CQRS (Command Query Responsibility Segregation)
-*   **Commands (Write)**: Handled via Entity Framework Core 8 to leverage change tracking and complex domain logic.
-*   **Queries (Read)**: Handled via **Dapper**. Raw SQL queries bypass EF Core overhead, directly projecting database views into lightweight DTOs for maximum performance.
-*   **Pipeline Behaviors**: Cross-cutting concerns (Logging, Validation via `FluentValidation`, Transactions, and Security Authorization) are injected seamlessly via MediatR behaviors.
-
-### 3. Result Pattern (Railway-Oriented Programming)
-Exceptions are not used for business logic flow. A custom `Result<T>` and `Error` pattern is utilized across all layers, translating strongly-typed domain errors into standardized HTTP responses.
-
----
-
-## Embedded Systems Architecture (ESP32 / C++)
-
-The firmware running on the ESP32 microcontroller is engineered for fault tolerance in unstable network environments.
-
-*   **Finite State Machine**: The core logic operates on a state machine (`BOOT`, `CONNECT_WIFI`, `ONLINE`, `DEGRADED_OFFLINE`, `SAFE_MODE`).
-*   **Offline Resilience (Circular Buffer)**: Implemented a custom `TelemetryQueue` allocated in IRAM. If the network drops, data is queued locally. Once restored, the batch is flushed to the server.
-*   **Hardware Fail-Safes**: Critical thresholds trigger local hardware interrupts to shut down high-voltage relays, completely bypassing the backend to ensure physical safety.
-
----
-
-## Technology Stack
-
-| Category | Technologies |
+| Раздел | Описание |
 | :--- | :--- |
-| **Framework** | .NET 8, ASP.NET Core Web API |
-| **Data Access** | Entity Framework Core 8, Dapper, Npgsql (PostgreSQL 16) |
-| **Message Broker** | RabbitMQ, MassTransit |
-| **RPC & Real-Time** | gRPC, Protobuf, SignalR |
-| **Background Jobs** | Quartz.NET |
-| **Testing** | xUnit, Testcontainers, Respawn, NSubstitute, FluentAssertions, NetArchTest |
-| **Observability** | Serilog, Elasticsearch, Kibana (ELK) |
-| **Gateway & Auth** | YARP, BCrypt.Net, JWT Bearer |
-| **Embedded / Edge** | PlatformIO, C++, FreeRTOS |
-| **Infrastructure** | Docker, Docker Compose, GitHub Actions |
+| [Оглавление документации](docs/README.md) | Общая карта разделов репозитория |
+| [Архитектура системы](docs/architecture/overview.md) | Топология сервисов, инфраструктура, порты и паттерны |
+| [Протокол MQTT + HTTP fallback + OTA](docs/architecture/mqtt-and-http-protocol.md) | Топики EMQX, авторизация устройств, резервные маршруты и OTA |
+| [Аппаратная часть и прошивка ESP32](docs/architecture/hardware-and-firmware.md) | Dual-Core FreeRTOS, `AquaCore`, `PinMap.h`, датчики, реле и меню |
+| [Паспорта микросервисов](docs/services/) | Отдельная карточка по каждому из 9 сервисов |
 
 ---
 
-## Local Deployment
+# Локальный запуск стенда (Wokwi и физический ESP32)
 
-The entire backend infrastructure is fully containerized and can be launched with a single command. 
+> Пошаговая инструкция по локальному развёртыванию бэкенда **AquaAPI** (`Docker Compose` + `EMQX`) и подключению контроллера **AquaSmart ESP32** в симуляторе **Wokwi for VS Code** либо на реальной плате **ESP32**.
 
-**Prerequisites**: Docker Desktop
+---
 
-Clone the repository:
-   ```bash
-   git clone https://github.com/romansevryuk375/aquasmart-iot-platform.git
-   cd aquasmart-iot-platform
+## 1. Требования
+
+- **Docker Desktop** (включённый Docker Compose v2).
+- **VS Code** с расширениями:
+  - **PlatformIO IDE** (`platformio.platformio-ide`) — сборка и прошивка ESP32;
+  - **Wokwi Simulator** (`wokwi.wokwi-vscode`) — для запуска виртуального стенда.
+- **PowerShell** (Windows) для запуска скрипта автоматического сидинга [scripts/seed-local-dev.ps1](scripts/seed-local-dev.ps1).
+- Для физической платы ESP32: кабель USB-данных и установленный драйвер USB-UART (`CP210x` / `CH340`), а также общая Wi-Fi сеть `2.4 ГГц` с ПК.
+
+---
+
+## 2. Подготовка и запуск бэкенда (Docker Compose)
+
+1. Клонируйте репозиторий и перейдите в корень проекта:
+   ```powershell
+   git clone https://github.com/RomanSevryuk375/AquaAPI.git
+   cd AquaAPI
    ```
-Start the infrastructure (Databases, RabbitMQ, ELK Stack, Microservices):
-    ```bash
-    docker compose up --build -d
-    ```
-Access the endpoints:
 
-        API Gateway: http://localhost:5055
+2. Создайте файл `.env` из шаблона (если его ещё нет) и заполните секреты (`JWT_SECRET_KEY` и `DeviceSettings__TokenHmacSecret` — минимум 32 символа):
+   ```powershell
+   Copy-Item .env.example .env
+   ```
 
-        RabbitMQ Management: http://localhost:15672 (guest/guest)
+3. Запустите весь стек микросервисов и инфраструктуры:
+   ```powershell
+   docker compose up -d
+   ```
+   При первом запуске (или после изменений в сервисах) используйте `docker compose up --build -d`.
 
-        Kibana (Logs): http://localhost:5601
+4. Убедитесь, что ключевые контейнеры поднялись и здоровы:
+   ```powershell
+   docker compose ps
+   ```
+   Основные локальные точки входа:
+   - **API Gateway (HTTP):** `http://localhost:5055`
+   - **EMQX MQTT Broker:** `localhost:1883` (веб-панель: `http://localhost:18083`)
+   - **Firmware Service (прямой порт в dev):** `http://localhost:5238`
+   - **RabbitMQ Management:** `http://localhost:15672`
+   - **MinIO Console:** `http://localhost:9001`
 
-Entity Framework migrations are applied automatically upon container startup via DatabaseMigrationService.
+> **Если PowerShell блокирует запуск `.ps1` скриптов**, разрешите локальные скрипты один раз:
+> ```powershell
+> Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+> ```
+> Либо запускайте скрипты через `powershell -ExecutionPolicy Bypass -File .\scripts\seed-local-dev.ps1 ...`.
+
+---
+
+## 3. Вариант А: Запуск стенда в Wokwi (VS Code)
+
+В Wokwi для VS Code используется встроенный Private IoT Gateway — доступ из виртуального ESP32 к локальному `docker compose` на вашем ПК идёт через специальный хост **`host.wokwi.internal`**.
+
+### Шаг 1. Засидить БД и сгенерировать конфиг прошивки
+
+Выполните из корня репозитория:
+
+```powershell
+.\scripts\seed-local-dev.ps1 -LanHost "host.wokwi.internal" -BuildFirmware
+```
+
+Скрипт идемпотентен (безопасно запускать повторно) и автоматически:
+- создаст/авторизует демо-пользователя `dev@aquasmart.local` / `DevPassword123!`;
+- зарегистрирует контроллер с MAC-адресом Wokwi (`24:0A:C4:00:01:10`), экосистему `Main Aquarium`, 6 датчиков (`Water Temp`, `Surface Temp`, `Air Temp`, `Air Humidity`, `Soil Moisture`, `Water Level`), 4 реле (`CH1 Filter`, `CH2 Heater`, `CH3 Light`, `CH4 Pump`), правила автоматизации и профиль в `FirmwareService`;
+- создаст локальный (gitignored) файл `firmware/AquaSmart_ESP32/src/LocalDevSecrets.h` с адресами `http://host.wokwi.internal:5055` и `host.wokwi.internal:1883`, `ControllerId` и `DeviceToken`;
+- соберёт прошивку `.pio/build/esp32dev/firmware.bin`.
+
+### Шаг 2. Запустить симуляцию Wokwi
+
+1. Откройте в VS Code папку [firmware/AquaSmart_ESP32](firmware/AquaSmart_ESP32) (или файл [diagram.json](firmware/AquaSmart_ESP32/diagram.json) в корневом окне VS Code).
+2. Нажмите `F1` → **Wokwi: Start Simulator** (или кнопку ▶ на вкладке `diagram.json`).
+
+### Шаг 3. Проверка работы стенда
+
+- **Serial Monitor** должен показать последовательность:
+  - `[BOOT] AquaSmart firmware v1.0.0`
+  - `[SENS] Init: aht=1 ds18=2 soil=1`
+  - `[WiFi] Connected`
+  - `[CFG] Synced config v... (sensors=6 relays=4)`
+  - `[MQTT] Connected` → публикация `relays/state` и телеметрии.
+- **Экран LCD1602:** `MQTT OK <время>` и показания датчиков (`Tw:25.4C RH:55%`).
+- **Управление с панели стенда:**
+  - Клик по центру энкодера `KY-040` (**SELECT**) — вход в меню (`1. Sensors`, `2. Relays`, `3. Network`, `4. Queue & Time`, `5. Errors`, `6. System`).
+  - Поворот `KY-040` — навигация по пунктам и каналам (`1 щелчок = 1 пункт`).
+  - В разделе `2. Relays`: короткий **SELECT** переключает `ON/OFF` (переводя канал в `[MAN]`), длинное удержание **SELECT** (`≥ 1.2 с`) переключает режим `[MAN]/[AUTO]`.
+  - Синяя кнопка **BACK** (`GPIO 39`) — возврат на уровень вверх.
+  - Кликом по виртуальным датчикам (`ds_water`, `ds_surface`, `aht1`, `soil1`, `sw_level`) можно менять температуру, влажность и уровень воды в реальном времени.
+
+---
+
+## 4. Вариант Б: Запуск стенда на физическом ESP32 (локальный LAN)
+
+Физическая плата ESP32 подключается к вашему ПК напрямую по его локальному IP-адресу в Wi-Fi сети (`192.168.x.x`).
+
+### Шаг 1. Проверить сеть и открыть порты в Windows Firewall
+
+1. Убедитесь, что ПК и ESP32 находятся в одной локальной сети (ESP32 поддерживает только **Wi-Fi 2.4 ГГц**).
+2. Разрешите входящие TCP-подключения на порты `5055` (API Gateway) и `1883` (EMQX) в **PowerShell от имени администратора**:
+   ```powershell
+   New-NetFirewallRule -DisplayName "AquaAPI Gateway 5055" -Direction Inbound -Protocol TCP -LocalPort 5055 -Action Allow -Profile Private
+   New-NetFirewallRule -DisplayName "AquaAPI EMQX 1883" -Direction Inbound -Protocol TCP -LocalPort 1883 -Action Allow -Profile Private
+   ```
+3. Проверьте локальный IPv4-адрес Wi-Fi/Ethernet адаптера ПК (не VPN):
+   ```powershell
+   Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168.*' } | Format-Table InterfaceAlias, IPAddress
+   ```
+
+### Шаг 2. Узнать MAC-адрес платы ESP32
+
+Подключите ESP32 по USB и откройте Serial Monitor (`115200` бод) либо прочитайте MAC через `esptool`:
+
+```powershell
+& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" device monitor -d firmware\AquaSmart_ESP32 -b 115200
+```
+
+В первой строке `[MQTT] Configured ... clientId=aqua-esp32-XXXXXXXXXXXX` (или через `esptool.py read_mac`) будет MAC-адрес вида `30:AE:A4:07:0B:44`.
+
+### Шаг 3. Собрать и прошить ESP32 под ваш Wi-Fi и LAN IP
+
+Выполните сидинг с реальным MAC платы и параметрами вашей Wi-Fi сети (скрипт автоматически подставит ваш `192.168.x.x`, либо укажите его явно через `-LanHost`):
+
+```powershell
+.\scripts\seed-local-dev.ps1 `
+  -MacAddress "30:AE:A4:07:0B:44" `
+  -WifiSsid "ИМЯ_ВАШЕЙ_WIFI_2.4GHZ" `
+  -WifiPass "ПАРОЛЬ_WIFI" `
+  -LanHost "192.168.100.52" `
+  -BuildFirmware
+```
+
+Залейте прошивку в плату и откройте монитор порта:
+
+```powershell
+& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" run -d firmware\AquaSmart_ESP32 -t upload
+& "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" device monitor -d firmware\AquaSmart_ESP32 -b 115200
+```
+
+*(Либо используйте кнопки **PlatformIO: Upload** и **PlatformIO: Monitor** в VS Code.)*
+
+### Аппаратные требования при сборке на реальной плате
+
+Полная распиновка указана в [firmware/AquaSmart_ESP32/src/PinMap.h](firmware/AquaSmart_ESP32/src/PinMap.h):
+- **I2C (`GPIO 21` SDA, `GPIO 22` SCL):** подтяжки `4.7 кОм` к `3.3V` (LCD1602 `0x27`, DS1307 `0x68`, AHT20 `0x38`, Soil I2C `0x36`).
+- **OneWire (`GPIO 4`):** подтяжка `4.7 кОм` к `3.3V` (датчики DS18B20).
+- **Входы только на чтение (`GPIO 34, 35, 36, 39`):** на ESP32 у них **нет** внутренних pull-up резисторов — для `DT (35)`, `SW (36)` и `BACK (39)` обязательны внешние подтяжки `10 кОм` к `3.3V`.
+- **Реле `CH1..CH8` (`GPIO 16, 17, 18, 19, 25, 26, 27, 32`):** логика Active-LOW, при старте прошивки все каналы переводятся в безопасное состояние `safeState` до старта Wi-Fi/MQTT.
+
+> **Сброс сохранённых настроек NVS на физической плате:** если ранее в NVS платы уже были записаны старые Wi-Fi/URL/токен, выполните сброс через меню `6. System → Factory Reset` (удержание кнопки **BACK** 5 секунд) либо очистите флеш командой `pio run -d firmware\AquaSmart_ESP32 -t erase` перед прошивкой.
+
+---
+
+## 5. Проверка и автоматические тесты
+
+- **Unit-тесты ядра прошивки (`AquaCore`, 27 тестов, без локального `g++` — через Docker):**
+  ```powershell
+  .\scripts\test-esp32-native.ps1
+  ```
+- **Сквозная проверка MQTT / HTTP / OTA (`E2E-1..E2E-9`) против запущенного `docker compose`:**
+  ```powershell
+  python scripts/e2e_mqtt_acceptance.py
+  ```
+- **Учётные данные демо-пользователя после сидинга:** `dev@aquasmart.local` / `DevPassword123!` (состояние и `deviceToken` сохраняются в gitignored файле `scripts/.dev-seed.json`).
+
+---
+
+## 6. Частые проблемы
+
+| Симптом | Причина и решение |
+| :--- | :--- |
+| В Wokwi `errno: 104 "Connection reset by peer"` при обращении к `192.168.x.x` | Облачная сеть Wokwi блокирует приватные LAN IP. Запускайте сидинг с `-LanHost "host.wokwi.internal"` и пересоберите прошивку. |
+| `E005` / `E011` и нет ответа от `:5055` или `:1883` | Проверьте `docker compose ps` — контейнеры `api-gateway` и `aqua-emqx` должны быть `Up / Healthy`. Для физической ESP32 также проверьте правила Windows Firewall на портах `5055` и `1883` и отключите конфликтный VPN, если нужно. |
+| После пересоздания БД старый токен возвращает `401` | Запустите `.\scripts\seed-local-dev.ps1 -RecreateController -LanHost "<хост>" -BuildFirmware` — скрипт перевыпустит контроллер/токен и сбросит кэш Redis. |
+| На физической ESP32 прошивка продолжает стучаться по старому IP/Wi-Fi | В NVS сохранены прежние параметры. Выполните `Factory Reset` на плате или `pio run -d firmware\AquaSmart_ESP32 -t erase`, затем прошейте заново. |
