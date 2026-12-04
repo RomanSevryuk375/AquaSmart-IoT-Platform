@@ -41,7 +41,7 @@ packages/
 publish/
 
 # ASP.NET Core / local environment
-/docs
+/docs/_local/
 appsettings.Development.json
 appsettings.Local.json
 .env
